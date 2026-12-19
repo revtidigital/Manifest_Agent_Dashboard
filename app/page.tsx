@@ -154,11 +154,14 @@ export default async function Page({
       <header className="topbar">
         <div className="frame bar-inner">
           {brand()}
-          <form action={logout} className="account">
-            <button title="Sign out" aria-label="Sign out">
-              <LogOut size={17} />
-            </button>
-          </form>
+          <nav className="account" style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
+            <Link className="quiet-link" href="/outreach">Email Outreach</Link>
+            <form action={logout}>
+              <button title="Sign out" aria-label="Sign out">
+                <LogOut size={17} />
+              </button>
+            </form>
+          </nav>
         </div>
       </header>
       <main className="frame workspace">
@@ -198,6 +201,19 @@ async function AgentContent({ agent, query }: { agent: Agent; query: Query }) {
   const view = query.view === "completed" || query.view === "boards" ? query.view : "users";
   const title = view === "completed" ? "Completed sessions" : view === "boards" ? "Public boards" : "Participants";
   const db = database();
+  // Brevo outreach leads/sessions live exclusively in /outreach — never mix them into this
+  // tab. Collect the participant_ids behind any outreach-linked session and exclude them
+  // below exactly like hiddenParticipant, without touching agent_participant_directory.
+  const outreachParticipantIds = new Set<string>();
+  for (let offset = 0; ; offset += 500) {
+    const { data } = await db.from("agent_sessions")
+      .select("participant_id")
+      .eq("agent", agent)
+      .not("outreach_lead_id", "is", null)
+      .range(offset, offset + 499);
+    for (const row of data ?? []) outreachParticipantIds.add(row.participant_id);
+    if (!data || data.length < 500) break;
+  }
   // Filter before paging so hidden accounts never affect totals or page boundaries.
   const directory = [];
   const excluded: string[] = [];
@@ -211,7 +227,7 @@ async function AgentContent({ agent, query }: { agent: Agent; query: Query }) {
       .range(offset, offset + batch - 1);
     if (error) return <p role="alert" className="panel empty error">Could not load participants. Please refresh.</p>;
     for (const person of data) {
-      if (hiddenParticipant(person.email)) excluded.push(person.participant_id);
+      if (hiddenParticipant(person.email) || outreachParticipantIds.has(person.participant_id)) excluded.push(person.participant_id);
       else directory.push(person);
     }
     if (data.length < batch) break;
@@ -226,13 +242,13 @@ async function AgentContent({ agent, query }: { agent: Agent; query: Query }) {
   const start = (page - 1) * pageSize;
   const participants = matches.slice(start, start + pageSize);
   let completedQuery = db.from("agent_sessions").select("id", { head: true, count: "exact" })
-    .eq("agent", agent).eq("status", "completed");
+    .eq("agent", agent).eq("status", "completed").is("outreach_lead_id", null);
   if (excluded.length) completedQuery = completedQuery.not("participant_id", "in", "(" + excluded.join(",") + ")");
   const [completed, history] = await Promise.all([
     completedQuery,
     selected ? db.from("agent_sessions")
       .select("id,status,updated_at,board_status,coach_url")
-      .eq("agent", agent).eq("participant_id", selected.participant_id)
+      .eq("agent", agent).eq("participant_id", selected.participant_id).is("outreach_lead_id", null)
       .order("updated_at", { ascending: false }) : Promise.resolve({ data: [], error: null }),
   ]);
   const userSessions = history.data;
@@ -254,7 +270,7 @@ async function AgentContent({ agent, query }: { agent: Agent; query: Query }) {
     for (let offset = broadSearch ? 0 : start; ; offset += batch) {
       let request = db.from("agent_sessions")
         .select("id,participant_id,status,updated_at,board_status,coach_url", { count: "exact" })
-        .eq("agent", agent)
+        .eq("agent", agent).is("outreach_lead_id", null)
         .order("updated_at", { ascending: false }).order("id");
       request = view === "boards" ? request.eq("board_status", "public") : request.eq("status", "completed");
       if (term && !broadSearch) request = request.in("participant_id", [...byId.keys()]);
